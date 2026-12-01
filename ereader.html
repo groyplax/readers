@@ -1266,21 +1266,37 @@ function saveBooks(books) {
   const dels = [...persisted.keys()].filter(id => !seen.has(id));
   BOOKS = books.slice();
   if (!puts.length && !dels.length) return true;
+  writeBatch(puts, dels, false);
+  return true;
+}
+// iPhone Safari drops the database connection when the tab sits in the
+// background ("Connection to Indexed Database server lost"): the next write
+// throws or aborts. Reopen once and retry the same batch instead of failing.
+function writeBatch(puts, dels, retried) {
+  const before = new Map();
+  const undo = () => before.forEach((p, id) => { if (p) persisted.set(id, p); else persisted.delete(id); });
+  const reconnect = () => {
+    idbOpen().then(db => { idb = db; writeBatch(puts, dels, true); })
+      .catch(() => toast('Couldn\'t save to the library database. Reload the page, then try again.'));
+  };
   try {
     const tx = idb.transaction('books', 'readwrite');
     const st = tx.objectStore('books');
-    const before = new Map();
     puts.forEach(b => { before.set(b.id, persisted.get(b.id)); st.put(b); persisted.set(b.id, { ...b }); });
     dels.forEach(id => { before.set(id, persisted.get(id)); st.delete(id); persisted.delete(id); });
     tx.oncomplete = () => { if (libChannel) libChannel.postMessage('changed'); };
     tx.onabort = () => {
       // Nothing in this batch was written: forget it so the next save retries.
-      before.forEach((p, id) => { if (p) persisted.set(id, p); else persisted.delete(id); });
+      undo();
       const full = tx.error && tx.error.name === 'QuotaExceededError';
+      if (!full && !retried) { reconnect(); return; }
       toast('Couldn\'t save to the library database' + (full ? ' — the disk is full' : '') + '. Export a backup now.');
     };
-  } catch (e) { return false; }
-  return true;
+  } catch (e) {
+    undo();
+    if (!retried) reconnect();
+    else toast('Couldn\'t save to the library database. Reload the page, then try again.');
+  }
 }
 
 function idbOpen() {
