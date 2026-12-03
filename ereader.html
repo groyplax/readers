@@ -1028,18 +1028,34 @@ if (KEEPALIVE) {
   dv.setUint16(34, 16, true);
   ws(36, 'data');
   dv.setUint32(40, dataSize, true);
+  // Not pure digital silence: ±1 LSB (about -90 dB, inaudible), in case iOS
+  // treats an all-zero track as "not playing" and suspends the page anyway.
+  for (let i = 0; i < numSamples; i++) dv.setInt16(44 + i * 2, i % 2 ? 1 : -1, true);
   keepAliveEl = document.createElement('audio');
   keepAliveEl.id = 'keepAlive';
   keepAliveEl.loop = true;
   keepAliveEl.setAttribute('playsinline', '');
   keepAliveEl.src = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
   document.body.appendChild(keepAliveEl);
+  // If iOS pauses the loop while we're reading (speech taking the audio
+  // session, an interruption), restart it: once it stops, Safari freezes the
+  // page in the background and reading stops at the end of the sentence.
+  keepAliveEl.addEventListener('pause', () => {
+    if (keepAliveWanted) setTimeout(() => { if (keepAliveWanted && keepAliveEl.paused) keepAliveEl.play().catch(() => {}); }, 250);
+  });
 }
+let keepAliveWanted = false;
 function startKeepAlive() {
+  keepAliveWanted = true;
   if (KEEPALIVE && keepAliveEl) keepAliveEl.play().catch(() => {});
   if (KEEPALIVE && 'mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
 }
+// Before each sentence: make sure the loop is still running.
+function ensureKeepAlive() {
+  if (KEEPALIVE && keepAliveEl && keepAliveWanted && keepAliveEl.paused) keepAliveEl.play().catch(() => {});
+}
 function stopKeepAlive() {
+  keepAliveWanted = false;
   if (KEEPALIVE && keepAliveEl) keepAliveEl.pause();
   if (KEEPALIVE && 'mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
 }
@@ -2456,6 +2472,7 @@ function speakUnit(g) {
   activeUtterance = u;
   lastSpeechProgress = performance.now();
   if (synth.paused) synth.resume();  // a paused engine queues silently
+  ensureKeepAlive();
   synth.speak(u);
 }
 
