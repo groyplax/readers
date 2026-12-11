@@ -1265,7 +1265,7 @@ function selectVoice(name) {
   try { localStorage.setItem('vox_voice_name', name); } catch (e) {}
   renderVoiceGrid();
   if (voiceMap[name].kokoro && !kokoroTTS && !kokoroLoading) {
-    toast(`Downloading ${name}'s voice model (about ${kokoroConfig().mb} MB, only the first time)…`);
+    toast(`Downloading ${name}'s voice model (about ${kokoroConfig().mb} MB, ${kokoroNoCache() ? 'every time in no-cache mode' : 'only the first time'})…`);
     kokoroLoad().catch(() => {});
   }
   if (wantPlaying) restartAt(curWord, VOICE_SWITCH_DELAY);
@@ -1332,6 +1332,16 @@ function kokoroConfig() {
   if (force === 'light') return KOKORO_LEVELS[1];
   return KOKORO_LEVELS[kokoroLevel()];
 }
+// ?kokoro=nocache (iPhone memory experiment, 2026-12-11): load the model
+// without Transformers.js storing a copy in the Cache API. It caches by
+// cloning the download into caches.open('transformers-cache'), which may be
+// what tips Safari over its memory limit. The bundle doesn't expose
+// env.useBrowserCache, but a failing caches.open() is caught and loading
+// carries on uncached — so caches.open is made to fail while loading only.
+// Cost: the full model downloads again every time the page loads it.
+function kokoroNoCache() {
+  return new URLSearchParams(location.search).get('kokoro') === 'nocache';
+}
 
 // ════ CRASH GUARD ═════════════════════════
 // When Safari runs out of memory it kills the tab with no error we can
@@ -1393,10 +1403,20 @@ function kokoroLoad() {
   const tryLoad = async (cfg) => {
     kokoroMarkLoading(cfg);
     const { KokoroTTS } = await import(KOKORO_LIB);
-    const tts = await KokoroTTS.from_pretrained(KOKORO_MODEL,
-      { dtype: cfg.dtype, device: cfg.device, progress_callback: progress });
-    kokoroDevice = cfg.device + '/' + cfg.dtype;
-    return tts;
+    const noCache = kokoroNoCache() && typeof caches !== 'undefined';
+    if (noCache) {
+      // Free whatever earlier (crashed) attempts stored, then block caching.
+      try { await caches.delete('transformers-cache'); } catch (e) {}
+      caches.open = () => Promise.reject(new Error('Vox: model cache disabled (?kokoro=nocache)'));
+    }
+    try {
+      const tts = await KokoroTTS.from_pretrained(KOKORO_MODEL,
+        { dtype: cfg.dtype, device: cfg.device, progress_callback: progress });
+      kokoroDevice = cfg.device + '/' + cfg.dtype + (noCache ? ' (no cache)' : '');
+      return tts;
+    } finally {
+      if (noCache) delete caches.open;   // back to CacheStorage.prototype.open
+    }
   };
   const cfg = kokoroConfig();
   kokoroLoading = tryLoad(cfg)
