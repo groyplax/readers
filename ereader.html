@@ -1165,6 +1165,7 @@ function voiceQuality(v) {
 }
 
 function addKokoroVoices() {
+  if (!kokoroAvailable()) return;
   PREFERRED.forEach(p => {
     if (p.kokoro) voiceMap[p.name] = { kokoro: p.kokoro, lang: p.lang, name: p.name };
   });
@@ -1214,10 +1215,12 @@ function initVoices() {
 }
 
 function unavailReason(name) {
+  if (PREFERRED.some(p => p.kokoro && p.name === name)) return 'Mac only for now';
   if (IS_IOS) return name === 'Nicky' ? 'iPhone hides it from web apps' : 'Not on this iPhone';
   return 'Not installed on this Mac';
 }
 function unavailDetail(name) {
+  if (PREFERRED.some(p => p.kokoro && p.name === name)) return name + '\'s neural voice needs more memory than Safari allows on iPhone — the model crashed the tab. She works in Chrome or Safari on the Mac.';
   if (IS_IOS && name === 'Nicky') return 'Nicky works in iOS Speak Selection, but Apple blocks it for ALL web apps. Use Samantha here, or Speak Selection in Obsidian for Nicky.';
   if (IS_IOS) return name + ' isn\'t available to web apps on this iPhone.';
   return name + ': download it in System Settings → Accessibility → Spoken Content → Manage Voices, then fully restart the browser.';
@@ -1238,7 +1241,7 @@ function renderVoiceGrid() {
       <div class="voice-avatar" style="background:${p.bg};color:${p.color}">${p.gender}</div>
       <div class="voice-info">
         <div class="voice-name">${p.name}</div>
-        <span class="voice-tag">${p.kokoro ? kokoroTag() : available ? (/^en-GB/i.test(voiceMap[p.name].lang) ? 'Ready · UK' : 'Ready') : unavailReason(p.name)}</span>
+        <span class="voice-tag">${p.kokoro && available ? kokoroTag() : available ? (/^en-GB/i.test(voiceMap[p.name].lang) ? 'Ready · UK' : 'Ready') : unavailReason(p.name)}</span>
       </div>`;
     div.addEventListener('click', () => selectVoice(p.name));
     grid.appendChild(div);
@@ -1301,11 +1304,67 @@ kokoroAudio.preload = 'auto';
 document.body.appendChild(kokoroAudio);
 let kokoroTimer = null;
 
+// Model choices, best first; each crash during a load moves the device one
+// level down (see CRASH GUARD). Every ONNX variant was tried on WebGPU
+// 2026-12-11 (M4 Pro): fp32 and q4 are clean at ≈10× real time but both
+// ≈300 MB; q8 was slow (0.7×) and distorted; uint8 garbage; fp16 and q4f16
+// all NaN. So there is no small WebGPU model — which is why the iPhone
+// (whose Safari tab crashed loading fp32) is off by default: kokoroAvailable().
+const KOKORO_LEVELS = [
+  { device: 'webgpu', dtype: 'fp32', mb: 326 },
+  { device: 'webgpu', dtype: 'q4',   mb: 305 },
+  { device: 'wasm',   dtype: 'q8',   mb: 92 },
+];
+function kokoroLevel() {
+  const lvl = parseInt(localStorage.getItem('vox_kokoro_crashes') || '0', 10) || 0;
+  return Math.min(lvl, KOKORO_LEVELS.length - 1);
+}
+// iPhone/iPad: the full model ran Safari out of memory (tab killed) on
+// 2026-12-11 and no smaller model works, so Kokoro voices are greyed out
+// there unless a ?kokoro= override is in the URL (for experiments).
+function kokoroAvailable() {
+  return !IS_IOS || new URLSearchParams(location.search).has('kokoro');
+}
 function kokoroConfig() {
   const force = new URLSearchParams(location.search).get('kokoro');
-  // (fp16 on WebGPU was tried 2026-12-11: every sample came back NaN.)
-  if (force === 'wasm' || !navigator.gpu) return { device: 'wasm', dtype: 'q8', mb: 92 };
-  return { device: 'webgpu', dtype: 'fp32', mb: 326 };
+  if (force === 'wasm' || !navigator.gpu) return KOKORO_LEVELS[KOKORO_LEVELS.length - 1];
+  if (force === 'full') return KOKORO_LEVELS[0];
+  if (force === 'light') return KOKORO_LEVELS[1];
+  return KOKORO_LEVELS[kokoroLevel()];
+}
+
+// ════ CRASH GUARD ═════════════════════════
+// When Safari runs out of memory it kills the tab with no error we can
+// catch, and the page reloads — then the saved voice (Emma) would load the
+// same model and crash again, in a loop. So: mark "loading" before the model
+// loads and clear it after the first sentence is generated. A mark still
+// there on startup means the last attempt died: count it (next attempt uses
+// a lighter model), and switch back to a system voice for now.
+const KOKORO_LOADING_KEY = 'vox_kokoro_loading';
+let kokoroCrashNotice = '';
+(function kokoroCrashCheck() {
+  let mark = null;
+  try { mark = JSON.parse(localStorage.getItem(KOKORO_LOADING_KEY) || 'null'); } catch (e) {}
+  if (!mark) return;
+  try {
+    localStorage.removeItem(KOKORO_LOADING_KEY);
+    const crashes = (parseInt(localStorage.getItem('vox_kokoro_crashes') || '0', 10) || 0) + 1;
+    localStorage.setItem('vox_kokoro_crashes', String(crashes));
+    const kokoroNames = PREFERRED.filter(p => p.kokoro).map(p => p.name);
+    if (kokoroNames.includes(localStorage.getItem('vox_voice_name'))) {
+      localStorage.setItem('vox_voice_name', 'Samantha');
+      selectedVoiceName = 'Samantha';
+    }
+    const next = KOKORO_LEVELS[kokoroLevel()];
+    kokoroCrashNotice = `Emma's voice (${mark.dtype} model) crashed this page last time, so you're on Samantha for now. `
+      + `Tap Emma to try again with a lighter model (${next.device === 'wasm' ? 'slow fallback' : next.dtype + ', ' + next.mb + ' MB'}).`;
+  } catch (e) {}
+})();
+function kokoroMarkLoading(cfg) {
+  try { localStorage.setItem(KOKORO_LOADING_KEY, JSON.stringify({ dtype: cfg.dtype, device: cfg.device, t: Date.now() })); } catch (e) {}
+}
+function kokoroClearLoading() {
+  try { localStorage.removeItem(KOKORO_LOADING_KEY); } catch (e) {}
 }
 
 function kokoroTag() {
@@ -1332,6 +1391,7 @@ function kokoroLoad() {
     }
   };
   const tryLoad = async (cfg) => {
+    kokoroMarkLoading(cfg);
     const { KokoroTTS } = await import(KOKORO_LIB);
     const tts = await KokoroTTS.from_pretrained(KOKORO_MODEL,
       { dtype: cfg.dtype, device: cfg.device, progress_callback: progress });
@@ -1352,7 +1412,7 @@ function kokoroLoad() {
       }
       return tts;
     })
-    .catch((err) => { kokoroFailed = String(err && err.message || err); throw err; })
+    .catch((err) => { kokoroClearLoading(); kokoroFailed = String(err && err.message || err); throw err; })
     .finally(() => { kokoroLoading = null; renderVoiceGrid(); });
   renderVoiceGrid();
   return kokoroLoading;
@@ -1376,6 +1436,7 @@ function kokoroWav(samples, sr) {
 // A blip of silence, played from the play tap so iOS lets this element
 // play later (after the async generation) without another tap.
 const KOKORO_SILENCE = URL.createObjectURL(kokoroWav(new Float32Array(1200), 24000));
+if (kokoroCrashNotice) setTimeout(() => toast(kokoroCrashNotice), 1500);
 
 function kokoroGenerate(voice, text) {
   const key = voice + '|' + text;
@@ -1383,6 +1444,7 @@ function kokoroGenerate(voice, text) {
   const job = kokoroChain = kokoroChain.catch(() => {}).then(async () => {
     const tts = await kokoroLoad();
     const out = await tts.generate(text, { voice, speed: 1 });
+    kokoroClearLoading();   // survived load + first generation: not a crash
     return { url: URL.createObjectURL(kokoroWav(out.audio, out.sampling_rate)),
              dur: out.audio.length / out.sampling_rate };
   });
