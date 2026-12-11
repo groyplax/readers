@@ -1047,7 +1047,9 @@ if (KEEPALIVE) {
 let keepAliveWanted = false;
 function startKeepAlive() {
   keepAliveWanted = true;
-  if (KEEPALIVE && keepAliveEl) keepAliveEl.play().catch(() => {});
+  // Kokoro voices play through their own <audio> element, which keeps the
+  // page alive by itself; a second element would fight it for the session.
+  if (KEEPALIVE && keepAliveEl && !isKokoro()) keepAliveEl.play().catch(() => {});
   if (KEEPALIVE && 'mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
 }
 // Before each sentence: make sure the loop is still running.
@@ -1111,6 +1113,7 @@ function restartAt(g, delayMs) {
   cancelPendingRestart();
   activeUtterance = null;
   synth.cancel();
+  kokoroStop();
   scheduleRestart(g, delayMs);
 }
 
@@ -1147,6 +1150,9 @@ function newEntry() { openCompose('new'); }
 const PREFERRED = [
   { name: 'Nicky',    gender: '♀', color: '#e87cb0', bg: '#4a1e35' },
   { name: 'Samantha', gender: '♀', color: '#4f9de8', bg: '#1a3050' },
+  // Neural voice, generated in the browser by Kokoro (see KOKORO below) — not
+  // a Web Speech voice, so it works the same on every device, iPhone included.
+  { name: 'Emma',     gender: '♀', color: '#7fd1ae', bg: '#173a2e', kokoro: 'bf_emma', lang: 'en-GB' },
 ];
 let voiceMap = {};   // name -> best matching SpeechSynthesisVoice
 let selectedVoiceName = localStorage.getItem('vox_voice_name') || '';
@@ -1158,9 +1164,21 @@ function voiceQuality(v) {
   return 1;
 }
 
+function addKokoroVoices() {
+  PREFERRED.forEach(p => {
+    if (p.kokoro) voiceMap[p.name] = { kokoro: p.kokoro, lang: p.lang, name: p.name };
+  });
+}
+
 function refreshVoices() {
   const all = synth.getVoices();
-  if (!all.length) return false;
+  if (!all.length) {
+    // Web Speech voices not listed yet: still show the Kokoro voices.
+    addKokoroVoices();
+    if (voiceMap[localStorage.getItem('vox_voice_name')]) selectedVoiceName = localStorage.getItem('vox_voice_name');
+    renderVoiceGrid();
+    return false;
+  }
 
   if (/[?&]debug/.test(location.search)) {
     const dbg = document.getElementById('voiceDebug');
@@ -1177,7 +1195,11 @@ function refreshVoices() {
       voiceMap[p.name] = matches[0];
     }
   });
+  addKokoroVoices();
 
+  // A voice list that arrives late must not override the saved choice.
+  const saved = localStorage.getItem('vox_voice_name');
+  if (saved && voiceMap[saved]) selectedVoiceName = saved;
   if (!voiceMap[selectedVoiceName]) {
     selectedVoiceName = PREFERRED.map(p => p.name).find(n => voiceMap[n]) || '';
   }
@@ -1216,7 +1238,7 @@ function renderVoiceGrid() {
       <div class="voice-avatar" style="background:${p.bg};color:${p.color}">${p.gender}</div>
       <div class="voice-info">
         <div class="voice-name">${p.name}</div>
-        <span class="voice-tag">${available ? (/^en-GB/i.test(voiceMap[p.name].lang) ? 'Ready · UK' : 'Ready') : unavailReason(p.name)}</span>
+        <span class="voice-tag">${p.kokoro ? kokoroTag() : available ? (/^en-GB/i.test(voiceMap[p.name].lang) ? 'Ready · UK' : 'Ready') : unavailReason(p.name)}</span>
       </div>`;
     div.addEventListener('click', () => selectVoice(p.name));
     grid.appendChild(div);
@@ -1239,10 +1261,241 @@ function selectVoice(name) {
   measuredWpm = null;
   try { localStorage.setItem('vox_voice_name', name); } catch (e) {}
   renderVoiceGrid();
+  if (voiceMap[name].kokoro && !kokoroTTS && !kokoroLoading) {
+    toast(`Downloading ${name}'s voice model (about ${kokoroConfig().mb} MB, only the first time)…`);
+    kokoroLoad().catch(() => {});
+  }
   if (wantPlaying) restartAt(curWord, VOICE_SWITCH_DELAY);
 }
 
 function getSelectedVoice() { return voiceMap[selectedVoiceName] || null; }
+function isKokoro() { const v = getSelectedVoice(); return !!(v && v.kokoro); }
+
+// ════ KOKORO (neural voices, in-browser) ═
+// Kokoro-82M (Apache-2.0) runs locally in the page via kokoro-js / ONNX
+// Runtime: the library loads from the CDN and the model from Hugging Face
+// the first time a Kokoro voice is used, then both sit in the browser cache.
+// Each sentence (the same speech unit Web Speech uses) is generated to a WAV
+// and played through one <audio> element; the next sentences are generated
+// while the current one plays. kokoro-js gives no word timings, so the word
+// highlight is spread over the sentence's audio by word length.
+// Engine: WebGPU + full-precision model wherever WebGPU exists (≈10× real
+// time on an M4 Pro). WASM is only a last resort: without cross-origin
+// isolation (GitHub Pages can't send COOP/COEP) it runs single-threaded at
+// ≈0.6× real time even on an M4 Pro, so sentences arrive late. Force WASM
+// for testing with ?kokoro=wasm.
+const KOKORO_LIB = 'https://cdn.jsdelivr.net/npm/kokoro-js@1.2.1/dist/kokoro.web.js';
+const KOKORO_MODEL = 'onnx-community/Kokoro-82M-v1.0-ONNX';
+const KOKORO_PREFETCH = 2;      // sentences generated ahead of the one playing
+const KOKORO_CACHE_MAX = 8;     // generated sentences kept (blob URLs)
+let kokoroTTS = null;           // loaded KokoroTTS instance
+let kokoroLoading = null;       // Promise while loading
+let kokoroPct = 0;              // model download progress
+let kokoroFailed = '';          // last load error
+let kokoroDevice = '';
+let kokoroChain = Promise.resolve();   // generation runs one at a time
+const kokoroCache = new Map();         // `${voice}|${text}` -> Promise<{url, dur}>
+const kokoroAudio = document.createElement('audio');
+kokoroAudio.setAttribute('playsinline', '');
+kokoroAudio.preload = 'auto';
+document.body.appendChild(kokoroAudio);
+let kokoroTimer = null;
+
+function kokoroConfig() {
+  const force = new URLSearchParams(location.search).get('kokoro');
+  // (fp16 on WebGPU was tried 2026-12-11: every sample came back NaN.)
+  if (force === 'wasm' || !navigator.gpu) return { device: 'wasm', dtype: 'q8', mb: 92 };
+  return { device: 'webgpu', dtype: 'fp32', mb: 326 };
+}
+
+function kokoroTag() {
+  if (kokoroTTS) return 'Neural · UK';
+  if (kokoroLoading) return 'Loading ' + kokoroPct + '%';
+  if (kokoroFailed) return 'Failed to load — tap';
+  return 'Neural · tap to load';
+}
+
+function kokoroLoad() {
+  if (kokoroTTS) return Promise.resolve(kokoroTTS);
+  if (kokoroLoading) return kokoroLoading;
+  kokoroFailed = '';
+  kokoroPct = 0;
+  let lastPaint = 0;
+  const progress = (p) => {
+    if (p.status !== 'progress' || !/\.onnx/.test(p.file || '')) return;
+    kokoroPct = Math.round(p.progress || 0);
+    lastSpeechProgress = performance.now();   // downloading counts as progress
+    if (performance.now() - lastPaint > 250) {
+      lastPaint = performance.now();
+      renderVoiceGrid();
+      if (playing && isKokoro()) setStatus('Loading voice ' + kokoroPct + '%…', 'playing');
+    }
+  };
+  const tryLoad = async (cfg) => {
+    const { KokoroTTS } = await import(KOKORO_LIB);
+    const tts = await KokoroTTS.from_pretrained(KOKORO_MODEL,
+      { dtype: cfg.dtype, device: cfg.device, progress_callback: progress });
+    kokoroDevice = cfg.device + '/' + cfg.dtype;
+    return tts;
+  };
+  const cfg = kokoroConfig();
+  kokoroLoading = tryLoad(cfg)
+    .catch((err) => {
+      if (cfg.device !== 'webgpu') throw err;
+      console.warn('Kokoro WebGPU failed, falling back to WASM', err);
+      return tryLoad({ device: 'wasm', dtype: 'q8' });
+    })
+    .then((tts) => {
+      kokoroTTS = tts;
+      if (kokoroDevice.startsWith('wasm')) {
+        toast('This browser has no WebGPU, so Emma runs slowly here — expect pauses between sentences.');
+      }
+      return tts;
+    })
+    .catch((err) => { kokoroFailed = String(err && err.message || err); throw err; })
+    .finally(() => { kokoroLoading = null; renderVoiceGrid(); });
+  renderVoiceGrid();
+  return kokoroLoading;
+}
+
+// Float32 PCM → 16-bit WAV blob
+function kokoroWav(samples, sr) {
+  const buf = new ArrayBuffer(44 + samples.length * 2);
+  const dv = new DataView(buf);
+  const ws = (off, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i)); };
+  ws(0, 'RIFF'); dv.setUint32(4, 36 + samples.length * 2, true); ws(8, 'WAVE');
+  ws(12, 'fmt '); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+  dv.setUint32(24, sr, true); dv.setUint32(28, sr * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+  ws(36, 'data'); dv.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    dv.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  return new Blob([buf], { type: 'audio/wav' });
+}
+// A blip of silence, played from the play tap so iOS lets this element
+// play later (after the async generation) without another tap.
+const KOKORO_SILENCE = URL.createObjectURL(kokoroWav(new Float32Array(1200), 24000));
+
+function kokoroGenerate(voice, text) {
+  const key = voice + '|' + text;
+  if (kokoroCache.has(key)) return kokoroCache.get(key);
+  const job = kokoroChain = kokoroChain.catch(() => {}).then(async () => {
+    const tts = await kokoroLoad();
+    const out = await tts.generate(text, { voice, speed: 1 });
+    return { url: URL.createObjectURL(kokoroWav(out.audio, out.sampling_rate)),
+             dur: out.audio.length / out.sampling_rate };
+  });
+  kokoroCache.set(key, job);
+  job.catch(() => kokoroCache.delete(key));
+  while (kokoroCache.size > KOKORO_CACHE_MAX) {
+    const [oldKey, old] = kokoroCache.entries().next().value;
+    kokoroCache.delete(oldKey);
+    old.then(r => URL.revokeObjectURL(r.url)).catch(() => {});
+  }
+  return job;
+}
+
+// The text one speech unit speaks — same build as the Web Speech path.
+function unitText(chunk) {
+  let text = ''; const starts = [];
+  chunk.forEach((w, i) => { if (i) text += ' '; starts.push(text.length); text += w.spoken; });
+  return { text, starts };
+}
+
+function kokoroPrefetch(voice, sIdx) {
+  for (let k = 1; k <= KOKORO_PREFETCH; k++) {
+    const s = sentences[sIdx + k];
+    if (!s) break;
+    const chunk = s.words.filter(w => w.spoken);
+    if (chunk.length) kokoroGenerate(voice, unitText(chunk).text).catch(() => {});
+  }
+}
+
+function kokoroStop() {
+  if (kokoroTimer) { clearInterval(kokoroTimer); kokoroTimer = null; }
+  kokoroAudio.onplaying = kokoroAudio.onended = kokoroAudio.onerror = kokoroAudio.ontimeupdate = null;
+  if (!kokoroAudio.paused) kokoroAudio.pause();
+}
+function kokoroActive() { return !kokoroAudio.paused && !kokoroAudio.ended; }
+
+// Unlock the audio element inside the user's tap (iOS autoplay rule).
+function kokoroUnlock() {
+  kokoroAudio.src = KOKORO_SILENCE;
+  kokoroAudio.play().catch(() => {});
+}
+
+function kokoroSpeakUnit(g, sIdx, chunk) {
+  const voice = getSelectedVoice().kokoro;
+  const { text } = unitText(chunk);
+  const job = { _kokoro: true, _stallLimit: kokoroTTS ? 30000 : 180000 };
+  activeUtterance = job;
+  lastSpeechProgress = performance.now();
+  if (!kokoroTTS && !stallRetries) setStatus('Loading voice…', 'playing');
+  // A Web Speech loop or utterance must not compete with this audio element.
+  if (synth.speaking || synth.pending) synth.cancel();
+  if (KEEPALIVE && keepAliveEl && !keepAliveEl.paused) { keepAliveWanted = false; keepAliveEl.pause(); }
+
+  kokoroGenerate(voice, text).then(({ url, dur }) => {
+    if (job !== activeUtterance || !playing) return;
+    kokoroPrefetch(voice, sIdx);
+    // Word timing: share the sentence's audio out by word length, with a
+    // little extra after punctuation where the voice pauses.
+    const weights = chunk.map(w => {
+      const core = w.spoken.replace(/[^\p{L}\p{N}]/gu, '').length;
+      return Math.max(1, core) + 1 + (/[.!?…]["”’)]*$/.test(w.spoken) ? 4 : /[,;:—–]["”’)]*$/.test(w.spoken) ? 2 : 0);
+    });
+    const total = weights.reduce((a, b) => a + b, 0);
+    const bounds = []; let acc = 0;
+    weights.forEach(wt => { bounds.push(acc / total); acc += wt; });
+    job._stallLimit = Math.max(STALL_MS, (dur / speechRate) * 2000 + 3000);
+
+    let t0 = 0, lastT = -1;
+    const tick = () => {
+      if (job !== activeUtterance) return;
+      const t = kokoroAudio.currentTime;
+      if (t !== lastT) { lastT = t; lastSpeechProgress = performance.now(); }
+      const frac = Math.min(1, t / dur);
+      let i = 0;
+      while (i + 1 < bounds.length && bounds[i + 1] <= frac) i++;
+      if (chunk[i].globalIdx !== curWord) setCurrentWord(chunk[i].globalIdx);
+    };
+    kokoroAudio.onplaying = () => {
+      if (job !== activeUtterance) return;
+      t0 = performance.now();
+      lastSpeechProgress = t0;
+      if (!startedSincePlay || stallRetries) setStatus('Playing…', 'playing');
+      startedSincePlay = true;
+      if (!kokoroTimer) kokoroTimer = setInterval(tick, 80);
+    };
+    kokoroAudio.ontimeupdate = tick;
+    kokoroAudio.onended = () => {
+      if (job !== activeUtterance || !playing) return;
+      if (kokoroTimer) { clearInterval(kokoroTimer); kokoroTimer = null; }
+      if (t0) recordWpm(chunk.length, performance.now() - t0);
+      activeUtterance = null;
+      stallRetries = 0;
+      advanceFrom(sIdx);
+    };
+    kokoroAudio.onerror = () => {
+      if (job !== activeUtterance) return;
+      speechFailed('audio error');
+    };
+    kokoroAudio.src = url;
+    kokoroAudio.playbackRate = speechRate;
+    kokoroAudio.preservesPitch = true;
+    kokoroAudio.play().catch((err) => {
+      if (job !== activeUtterance) return;
+      // iOS refused to play without a fresh tap: pause and ask for one.
+      pauseReading();
+      toast('Tap play to continue (' + (err && err.name || 'playback blocked') + ')');
+    });
+  }).catch((err) => {
+    if (job !== activeUtterance) return;
+    speechFailed('voice failed to load');
+    toast('Emma\'s voice couldn\'t load: ' + (kokoroFailed || err) + '. Check the connection, or pick Nicky/Samantha.');
+  });
+}
 
 initVoices();
 
@@ -2363,6 +2616,7 @@ function togglePlay() {
   stallRetries = 0;
   startedSincePlay = false;
   if (followPaused) resumeFollow();
+  if (isKokoro()) kokoroUnlock();
   startKeepAlive();
   const start = curWord >= words.length ? 0 : curWord;
   speakFrom(start);
@@ -2373,6 +2627,7 @@ function speakFrom(g) {
   g = Math.max(0, Math.min(g, words.length - 1));
   cancelPendingRestart();
   if (synth.speaking || synth.pending) { activeUtterance = null; synth.cancel(); }
+  kokoroStop();
   playing = true;
   setPlayBtn(true);
   // During a watchdog retry, keep its "Still starting…" / "Reconnecting speech…"
@@ -2387,9 +2642,10 @@ function speakUnit(g) {
   const sent = sentences[sIdx];
   const chunk = sent.words.filter(w => w.globalIdx >= g && w.spoken);
   if (!chunk.length) { advanceFrom(sIdx); return; }
+  if (isKokoro()) { kokoroSpeakUnit(g, sIdx, chunk); return; }
+  if (wantPlaying) keepAliveWanted = true;   // a Kokoro sentence may have paused the loop
 
-  let text = ''; const starts = [];
-  chunk.forEach((w, i) => { if (i) text += ' '; starts.push(text.length); text += w.spoken; });
+  const { text, starts } = unitText(chunk);
 
   const u = new SpeechSynthesisUtterance(text);
   u.rate = engineRate(speechRate);
@@ -2430,29 +2686,7 @@ function speakUnit(g) {
 
   u.onend = () => {
     if (u !== activeUtterance || !playing) return;
-
-    if (speakWordCount >= 4) {
-      const elapsed = performance.now() - speakT0;
-      if (elapsed >= 1000) {
-        const wpm = speakWordCount / (elapsed / 60000);
-        if (speechRate !== lastWpmRate || selectedVoiceName !== lastWpmVoice) {
-          measuredWpm = wpm;
-          lastWpmRate = speechRate;
-          lastWpmVoice = selectedVoiceName;
-        } else {
-          measuredWpm = measuredWpm != null ? measuredWpm * 0.7 + wpm * 0.3 : wpm;
-        }
-        updateReadTime();
-        if (/[?&]debug/.test(location.search)) {
-          const dbg = document.getElementById('voiceDebug');
-          dbg.style.display = 'block';
-          const line = `slider ${speechRate.toFixed(1)}× → engine ${engineRate(speechRate).toFixed(2)} | measured ${Math.round(wpm)} wpm | avg ${Math.round(measuredWpm)} wpm | ${selectedVoiceName || 'default'}`;
-          const parts = dbg.textContent.split('── WPM ──');
-          dbg.textContent = parts[0].trimEnd() + '\n── WPM ──\n' + line;
-        }
-      }
-    }
-
+    recordWpm(speakWordCount, performance.now() - speakT0);
     activeUtterance = null;
     stallRetries = 0;
     advanceFrom(sIdx);
@@ -2460,13 +2694,7 @@ function speakUnit(g) {
   u.onerror = (e) => {
     if (e.error === 'canceled' || e.error === 'interrupted') return;
     if (u !== activeUtterance) return;
-    activeUtterance = null;
-    wantPlaying = false;
-    playing = false;
-    setPlayBtn(false);
-    stopKeepAlive();
-    setStatus('Speech error (' + (e.error || 'unknown') + ') — tap play to continue', '');
-    savePos();
+    speechFailed(e.error || 'unknown');
   };
 
   activeUtterance = u;
@@ -2474,6 +2702,40 @@ function speakUnit(g) {
   if (synth.paused) synth.resume();  // a paused engine queues silently
   ensureKeepAlive();
   synth.speak(u);
+}
+
+// Measured words-per-minute of a finished sentence → "time left" estimate.
+function recordWpm(wordCount, elapsed) {
+  if (wordCount < 4 || elapsed < 1000) return;
+  const wpm = wordCount / (elapsed / 60000);
+  if (speechRate !== lastWpmRate || selectedVoiceName !== lastWpmVoice) {
+    measuredWpm = wpm;
+    lastWpmRate = speechRate;
+    lastWpmVoice = selectedVoiceName;
+  } else {
+    measuredWpm = measuredWpm != null ? measuredWpm * 0.7 + wpm * 0.3 : wpm;
+  }
+  updateReadTime();
+  if (/[?&]debug/.test(location.search)) {
+    const dbg = document.getElementById('voiceDebug');
+    dbg.style.display = 'block';
+    const eng = isKokoro() ? 'kokoro ' + kokoroDevice : 'engine ' + engineRate(speechRate).toFixed(2);
+    const line = `slider ${speechRate.toFixed(1)}× → ${eng} | measured ${Math.round(wpm)} wpm | avg ${Math.round(measuredWpm)} wpm | ${selectedVoiceName || 'default'}`;
+    const parts = dbg.textContent.split('── WPM ──');
+    dbg.textContent = parts[0].trimEnd() + '\n── WPM ──\n' + line;
+  }
+}
+
+// The current sentence can't be spoken: stop and say so.
+function speechFailed(why) {
+  activeUtterance = null;
+  wantPlaying = false;
+  playing = false;
+  kokoroStop();
+  setPlayBtn(false);
+  stopKeepAlive();
+  setStatus('Speech error (' + why + ') — tap play to continue', '');
+  savePos();
 }
 
 function advanceFrom(sIdx) {
@@ -2514,6 +2776,7 @@ function finishedReading() {
   wantPlaying = false;
   playing = false;
   activeUtterance = null;
+  kokoroStop();
   stopKeepAlive();
   curWord = words.length;
   clearHighlights();
@@ -2529,6 +2792,7 @@ function pauseReading() {
   cancelPendingRestart();
   activeUtterance = null;
   synth.cancel();
+  kokoroStop();
   playing = false;
   setPlayBtn(false);
   stopKeepAlive();
@@ -2541,6 +2805,7 @@ function stopReading(resetHL = true) {
   cancelPendingRestart();
   activeUtterance = null;
   synth.cancel();
+  kokoroStop();
   playing = false;
   if (resetHL) clearHighlights();
   setPlayBtn(false);
@@ -2661,6 +2926,8 @@ function seekToWord(g) {
     activeUtterance = null;
     synth.cancel();
   }
+  if (kokoroActive()) activeUtterance = null;
+  kokoroStop();
   setCurrentWord(g);
   savePos();
   if (was) restartAt(g, 150);
@@ -2761,6 +3028,7 @@ function updateSpeedCommit(val) {
   speechRate = parseFloat(val);
   measuredWpm = null;
   try { localStorage.setItem('vox_speed', speechRate); } catch (e) {}
+  if (wantPlaying && isKokoro() && kokoroActive()) { kokoroAudio.playbackRate = speechRate; return; }
   if (wantPlaying) restartAt(curWord, 150);
 }
 
@@ -2930,7 +3198,7 @@ document.addEventListener('visibilitychange', () => {
     savePos();
     resumeOnReturn = wantPlaying;
   } else {
-    const engineActive = synth.speaking || synth.pending;
+    const engineActive = synth.speaking || synth.pending || kokoroActive();
     if (resumeOnReturn && (IS_IOS || !engineActive)) {
       startKeepAlive();
       restartAt(curWord, VOICE_SWITCH_DELAY);
